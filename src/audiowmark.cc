@@ -70,11 +70,21 @@ print_usage()
   printf ("Options for get / cmp:\n");
   printf ("  --detect-speed          detect and correct replay speed difference\n");
   printf ("  --detect-speed-patient  slower, more accurate speed detection\n");
+  printf ("  --dci-detect-mode <m>   set DCI detection mode (theater-capture/post-da-ad-capture)\n");
+  printf ("  --dci-decode            decode DCI payload fields (requires matching profile)\n");
   printf ("  --json <file>           write JSON results into file\n");
   printf ("\n");
   printf ("Options for add / get / cmp:\n");
   printf ("  --key <file>            load watermarking key from file\n");
   printf ("  --short <bits>          enable short payload mode\n");
+  printf ("  --dci-profile <p>       set DCI AFM profile (robust/inaudible)\n");
+  printf ("  --afm-robust            alias for --dci-profile robust\n");
+  printf ("  --afm-inaudible         alias for --dci-profile inaudible\n");
+  printf ("  --dci-theater <id>      set DCI theater ID for deterministic payload\n");
+  printf ("  --dci-time <id>         set DCI time ID (seconds or timecode)\n");
+  printf ("  --dci-reel <id>         set DCI reel ID for deterministic payload\n");
+  printf ("  --dci-scramble          scramble DCI payload using AES-CTR (not DRM)\n");
+  printf ("  --dci-seed <id>         override DCI payload seed (for decoding)\n");
   printf ("  --strength <s>          set watermark strength              [%.6g]\n", Params::water_delta * 1000);
   printf ("\n");
   printf ("  --input-format raw      use raw stream as input\n");
@@ -106,6 +116,9 @@ print_usage_hls()
   printf ("Watermarking options:\n");
   printf ("  --strength <s>        set watermark strength              [%.6g]\n", Params::water_delta * 1000);
   printf ("  --short <bits>        enable short payload mode\n");
+  printf ("  --dci-profile <p>     set DCI AFM profile (robust/inaudible)\n");
+  printf ("  --afm-robust          alias for --dci-profile robust\n");
+  printf ("  --afm-inaudible       alias for --dci-profile inaudible\n");
   printf ("  --key <file>          load watermarking key from file\n");
   printf ("  --bit-rate            set AAC bitrate\n");
 }
@@ -662,6 +675,7 @@ void
 parse_shared_options (ArgParser& ap)
 {
   int i;
+  string s;
   if (ap.parse_opt ("--short", i))
     {
       Params::payload_size = i;
@@ -672,10 +686,70 @@ parse_shared_options (ArgParser& ap)
         }
       Params::payload_short = true;
     }
-  ap.parse_opt ("--frames-per-bit", Params::frames_per_bit);
+  if (ap.parse_opt ("--frames-per-bit", Params::frames_per_bit))
+    Params::frames_per_bit_override = true;
   if (ap.parse_opt ("--linear"))
     {
       Params::mix = false;
+      Params::mix_override = true;
+    }
+  if (ap.parse_opt ("--dci-profile", s))
+    {
+      if (s == "robust")
+        Params::dci_profile = DCIProfile::DCI_ROBUST;
+      else if (s == "inaudible")
+        Params::dci_profile = DCIProfile::DCI_INAUDIBLE;
+      else
+        {
+          error ("audiowmark: unsupported DCI profile '%s'\n", s.c_str());
+          exit (1);
+        }
+    }
+  if (ap.parse_opt ("--afm-robust"))
+    Params::dci_profile = DCIProfile::DCI_ROBUST;
+  if (ap.parse_opt ("--afm-inaudible"))
+    Params::dci_profile = DCIProfile::DCI_INAUDIBLE;
+  if (ap.parse_opt ("--dci-theater", i))
+    {
+      Params::dci_theater_id = i;
+      Params::dci_theater_set = true;
+    }
+  if (ap.parse_opt ("--dci-time", i))
+    {
+      Params::dci_time_id = i;
+      Params::dci_time_set = true;
+    }
+  if (ap.parse_opt ("--dci-reel", i))
+    {
+      Params::dci_reel_id = i;
+      Params::dci_reel_set = true;
+    }
+  if (ap.parse_opt ("--dci-seed", i))
+    {
+      Params::dci_payload_seed_set = true;
+      Params::dci_payload_seed = i;
+    }
+  if (ap.parse_opt ("--dci-scramble"))
+    Params::dci_payload_scramble = true;
+  const bool dci_ids_set = Params::dci_theater_set || Params::dci_time_set || Params::dci_reel_set;
+  Params::dci_payload_enable = Params::dci_theater_set && Params::dci_time_set && Params::dci_reel_set;
+  if (dci_ids_set && !Params::dci_payload_enable)
+    {
+      string missing;
+      auto add_missing = [&missing] (const char *name)
+        {
+          if (!missing.empty())
+            missing += ", ";
+          missing += name;
+        };
+      if (!Params::dci_theater_set)
+        add_missing ("dci-theater");
+      if (!Params::dci_time_set)
+        add_missing ("dci-time");
+      if (!Params::dci_reel_set)
+        add_missing ("dci-reel");
+      error ("audiowmark: DCI payload requires --dci-theater, --dci-time, and --dci-reel (missing: %s)\n", missing.c_str());
+      exit (1);
     }
 }
 
@@ -806,6 +880,7 @@ parse_add_options (ArgParser& ap)
   if (ap.parse_opt ("--strength", f))
     {
       Params::water_delta = f / 1000;
+      Params::water_delta_override = true;
     }
 }
 
@@ -868,6 +943,7 @@ parse_get_options (ArgParser& ap)
   if (ap.parse_opt ("--sync-threshold", f))
     {
       Params::sync_threshold2 = f;
+      Params::sync_threshold_override = true;
     }
   if (ap.parse_opt ("--n-best", i))
     {
@@ -877,6 +953,21 @@ parse_get_options (ArgParser& ap)
           exit (1);
         }
       Params::get_n_best = i;
+      Params::get_n_best_override = true;
+    }
+  if (ap.parse_opt ("--dci-decode"))
+    Params::dci_decode = true;
+  if (ap.parse_opt ("--dci-detect-mode", s))
+    {
+      if (s == "theater-capture")
+        Params::dci_detect_mode = DCIDetectMode::DCI_THEATER_CAPTURE;
+      else if (s == "post-da-ad-capture")
+        Params::dci_detect_mode = DCIDetectMode::POST_DA_AD_CAPTURE;
+      else
+        {
+          error ("audiowmark: unsupported DCI detect mode '%s'\n", s.c_str());
+          exit (1);
+        }
     }
 }
 
@@ -942,6 +1033,7 @@ main (int argc, char **argv)
       parse_shared_options (ap);
 
       ap.parse_opt ("--bit-rate", Params::hls_bit_rate);
+      apply_dci_profile_settings();
 
       Key key = parse_key (ap);
       args = parse_positional (ap, "input_ts", "output_ts", "message_hex");
@@ -958,6 +1050,7 @@ main (int argc, char **argv)
     {
       parse_shared_options (ap);
       parse_add_options (ap);
+      apply_dci_profile_settings();
 
       Key key = parse_key (ap);
       args = parse_positional (ap, "input_wav", "watermarked_wav", "message_hex");
@@ -967,6 +1060,8 @@ main (int argc, char **argv)
     {
       parse_shared_options (ap);
       parse_get_options (ap);
+      apply_dci_profile_settings();
+      apply_dci_detection_settings();
 
       vector<Key> key_list = parse_key_list (ap);
       args = parse_positional (ap, "watermarked_wav");
@@ -976,6 +1071,8 @@ main (int argc, char **argv)
     {
       parse_shared_options (ap);
       parse_get_options (ap);
+      apply_dci_profile_settings();
+      apply_dci_detection_settings();
 
       ap.parse_opt ("--expect-matches", Params::expect_matches);
 

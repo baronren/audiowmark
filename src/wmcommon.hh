@@ -20,6 +20,7 @@
 
 #include <array>
 #include <complex>
+#include <cstdint>
 
 #include "random.hh"
 #include "rawinputstream.hh"
@@ -29,6 +30,8 @@
 #include <assert.h>
 
 enum class Format { AUTO = 1, RAW, RF64, WAV_PIPE };
+enum class DCIProfile { LEGACY = 0, DCI_ROBUST, DCI_INAUDIBLE };
+enum class DCIDetectMode { NONE = 0, DCI_THEATER_CAPTURE, POST_DA_AD_CAPTURE };
 
 class Params
 {
@@ -40,9 +43,11 @@ public:
   static constexpr int min_band          = 20;
 
   static           double water_delta;
+  static           bool   water_delta_override;
   static           std::string json_output;
   static           bool strict;
   static           bool mix;
+  static           bool mix_override;
   static           bool hard;                      // hard decode bits? (soft decoding is better)
   static           bool snr;                       // compute/show snr while adding watermark
 
@@ -59,7 +64,9 @@ public:
   static constexpr int sync_search_step    = 256;
   static constexpr int sync_search_fine    = 8;
   static           double sync_threshold2;         // minimum refined quality
+  static           bool   sync_threshold_override;
   static           int get_n_best;                 // minimum number of matches per decode step
+  static           bool   get_n_best_override;
 
   static constexpr size_t frames_pad_start = 250; // padding at start, in case track starts with silence
   static constexpr int mark_sample_rate = 44100; // watermark generation and detection sample rate
@@ -75,6 +82,27 @@ public:
   static           int test_truncate;
   static           int expect_matches;
 
+  static           bool   frames_per_bit_override;
+  static           int    profile_min_band;
+  static           int    profile_max_band;
+  static           bool   dynamic_strength;
+  static           double dynamic_strength_min;
+  static           double dynamic_strength_max;
+
+  static           DCIProfile dci_profile;
+  static           DCIDetectMode dci_detect_mode;
+  static           bool   dci_payload_enable;
+  static           bool   dci_payload_scramble;
+  static           bool   dci_decode;
+  static           uint32_t dci_theater_id;
+  static           uint32_t dci_time_id;
+  static           uint16_t dci_reel_id;
+  static           bool   dci_theater_set;
+  static           bool   dci_time_set;
+  static           bool   dci_reel_set;
+  static           bool   dci_payload_seed_set;
+  static           uint32_t dci_payload_seed;
+
   static           Format input_format;
   static           Format output_format;
 
@@ -88,6 +116,16 @@ public:
   static           std::string output_label;
 };
 
+struct DciPayload
+{
+  uint32_t theater_id = 0;
+  uint32_t time_id = 0;
+  uint16_t reel_id = 0;
+  uint8_t  profile_id = 0;
+  uint8_t  flags = 0;
+  uint32_t seed = 0;
+};
+
 typedef std::array<int, 30> UpDownArray;
 class UpDownGen
 {
@@ -99,7 +137,7 @@ public:
   UpDownGen (const Key& key, Random::Stream random_stream) :
     random_stream (random_stream),
     random (key, 0, random_stream),
-    bands_reorder (Params::max_band - Params::min_band + 1)
+    bands_reorder (Params::profile_max_band - Params::profile_min_band + 1)
   {
     UpDownArray x;
     assert (x.size() == Params::bands_per_frame);
@@ -108,7 +146,7 @@ public:
   get (int f, UpDownArray& up, UpDownArray& down)
   {
     for (size_t i = 0; i < bands_reorder.size(); i++)
-      bands_reorder[i] = Params::min_band + i;
+      bands_reorder[i] = Params::profile_min_band + i;
 
     random.seed (f, random_stream); // use per frame random seed
     random.shuffle (bands_reorder);
@@ -226,5 +264,9 @@ db_from_complex (std::complex<float> f, float min_dB)
 int add_stream_watermark (const Key& key, AudioInputStream *in_stream, AudioOutputStream *out_stream, const std::string& bits, size_t zero_frames);
 int add_watermark (const Key& key, const std::string& infile, const std::string& outfile, const std::string& bits);
 int get_watermark (const std::vector<Key>& key_list, const std::string& infile, const std::string& orig_pattern);
+void apply_dci_profile_settings();
+void apply_dci_detection_settings();
+std::string build_dci_payload_hex (const Key& key);
+bool decode_dci_payload (const Key& key, const std::vector<int>& bit_vec, DciPayload& payload);
 
 #endif /* AUDIOWMARK_WM_COMMON_HH */
