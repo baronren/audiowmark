@@ -7,9 +7,9 @@ CHECKS += hls-test raw-format-test
 endif
 
 EXTRA_DIST = detect-speed-test.sh block-decoder-test.sh clip-decoder-test.sh \
-       pipe-test.sh short-payload-test.sh sync-test.sh sample-rate-test.sh \
-       key-test.sh hls-test.sh wav-pipe-test.sh wav-subformat-test.sh test-programs.sh \
-       raw-format-test.sh
+        pipe-test.sh short-payload-test.sh sync-test.sh sample-rate-test.sh \
+        key-test.sh hls-test.sh wav-pipe-test.sh wav-subformat-test.sh test-programs.sh \
+        raw-format-test.sh dci-afm-harness.sh
 
 check: $(CHECKS)
 

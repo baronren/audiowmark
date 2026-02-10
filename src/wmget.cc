@@ -160,6 +160,23 @@ mix_or_linear_decode (const Key& key, vector<vector<complex<float>>>& fft_out, i
     return linear_decode (key, fft_out, n_channels);
 }
 
+static WavData
+downmix_wav_data (const WavData& wav_data)
+{
+  const int channels = wav_data.n_channels();
+  vector<float> mono;
+  mono.reserve (wav_data.n_values() / channels);
+  const auto& samples = wav_data.samples();
+  for (size_t i = 0; i < samples.size(); i += channels)
+    {
+      double sum = 0;
+      for (int ch = 0; ch < channels; ch++)
+        sum += samples[i + ch];
+      mono.push_back (sum / channels);
+    }
+  return WavData (mono, 1, wav_data.sample_rate(), wav_data.bit_depth());
+}
+
 class ResultSet
 {
 public:
@@ -174,6 +191,9 @@ public:
     Type              type;
     double            speed = 0;
     double            rating = 0;
+    double            confidence = 0;
+    bool              has_dci_payload = false;
+    DciPayload        dci_payload;
 
     bool
     approx_match (const Pattern& p) const
@@ -239,6 +259,12 @@ public:
     p.decode_error = decode_error;
     p.type = pattern_type;
     p.speed = speed;
+    /* heuristic confidence: normalize positive sync quality and penalize decode error */
+    const double quality_norm = sync_score.quality / (sync_score.quality + 1.0); // maps 0..inf to [0,1)
+    const double error_norm = 1.0 / (1.0 + decode_error); // decode_error >= 0 maps to 1..0
+    p.confidence = quality_norm * error_norm;
+    if (Params::dci_decode)
+      p.has_dci_payload = decode_dci_payload (key, bit_vec, p.dci_payload);
 
     patterns.push_back (p);
   }
@@ -369,13 +395,22 @@ public:
 
         const int seconds = pattern.time;
 
-        fprintf (outfile, "    { \"key\": \"%s\", \"pos\": \"%d:%02d\", \"bits\": \"%s\", \"quality\": %.5f, \"error\": %.6f, \"rating\": %.5f, \"type\": \"%s\", \"speed\": %.6f }",
+        fprintf (outfile, "    { \"key\": \"%s\", \"pos\": \"%d:%02d\", \"bits\": \"%s\", \"quality\": %.5f, \"error\": %.6f, \"rating\": %.5f, \"confidence\": %.5f, \"type\": \"%s\", \"speed\": %.6f",
                  json_escape (pattern.key.name()).c_str(),
                  seconds / 60, seconds % 60,
                  bit_vec_to_str (pattern.bit_vec).c_str(),
                  pattern.sync_score.quality, pattern.decode_error, pattern.rating,
-                 btype.c_str(),
+                 pattern.confidence, btype.c_str(),
                  pattern.speed);
+        if (pattern.has_dci_payload)
+          {
+            fprintf (outfile, ", \"dci\": { \"theater\": %u, \"time\": %u, \"reel\": %u, \"profile\": %u, \"flags\": %u, \"seed\": %u }",
+                     pattern.dci_payload.theater_id, pattern.dci_payload.time_id, pattern.dci_payload.reel_id,
+                     static_cast<unsigned int> (pattern.dci_payload.profile_id),
+                     static_cast<unsigned int> (pattern.dci_payload.flags),
+                     pattern.dci_payload.seed);
+          }
+        fprintf (outfile, " }");
       }
     fprintf (outfile, " ]\n}\n");
     fclose (outfile);
@@ -405,19 +440,19 @@ public:
                 }
             print_speed = false;
           }
-        if (pattern.type == Type::ALL) /* this is the combined pattern "all" */
-          {
-            const char *extra = "";
-            if (pattern.speed != 1)
-              extra = " SPEED";
+          if (pattern.type == Type::ALL) /* this is the combined pattern "all" */
+            {
+              const char *extra = "";
+              if (pattern.speed != 1)
+                extra = " SPEED";
 
-            printf ("pattern   all %s %.3f %.3f%s\n", bit_vec_to_str (pattern.bit_vec).c_str(),
-                                                      pattern.sync_score.quality, pattern.decode_error,
-                                                      extra);
-          }
-        else
-          {
-            string block_str;
+              printf ("pattern   all %s %.3f %.3f%s conf=%.3f\n", bit_vec_to_str (pattern.bit_vec).c_str(),
+                                                             pattern.sync_score.quality, pattern.decode_error,
+                                                             extra, pattern.confidence);
+            }
+          else
+            {
+              string block_str;
 
             switch (pattern.sync_score.block_type)
               {
@@ -434,11 +469,11 @@ public:
               block_str += "-SPEED";
 
             const int seconds = pattern.time;
-            printf ("pattern %2d:%02d %s %.3f %.3f %s\n", seconds / 60, seconds % 60, bit_vec_to_str (pattern.bit_vec).c_str(),
-                      pattern.sync_score.quality, pattern.decode_error, block_str.c_str());
-          }
-      }
-  }
+            printf ("pattern %2d:%02d %s %.3f %.3f %s conf=%.3f\n", seconds / 60, seconds % 60, bit_vec_to_str (pattern.bit_vec).c_str(),
+                      pattern.sync_score.quality, pattern.decode_error, block_str.c_str(), pattern.confidence);
+            }
+        }
+    }
   int
   print_match_count (const vector<int>& orig_bits)
   {
@@ -1003,6 +1038,15 @@ get_watermark (const vector<Key>& key_list, const string& infile, const string& 
           chunk_result_set.apply_time_offset (wav_chunk_loader.time_offset());
 
           result_set.merge (chunk_result_set);
+          if (Params::dci_detect_mode != DCIDetectMode::NONE && wav_data.n_channels() > 1)
+            {
+              ResultSet downmix_result_set;
+              WavData downmix_wav = downmix_wav_data (wav_data);
+
+              decode (downmix_result_set, key_list, downmix_wav, orig_bitvec, first_chunk);
+              downmix_result_set.apply_time_offset (wav_chunk_loader.time_offset());
+              result_set.merge (downmix_result_set);
+            }
           first_chunk = false;
         }
     }

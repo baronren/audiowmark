@@ -56,7 +56,8 @@ public:
     speed_clip = 3,
     mix = 4,
     bit_order = 5,
-    frame_position = 6
+    frame_position = 6,
+    dci_payload = 7
   };
 private:
   gcry_cipher_hd_t           aes_ctr_cipher = nullptr;

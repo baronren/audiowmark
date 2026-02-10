@@ -59,7 +59,7 @@ prepare_frame_mod (UpDownGen& up_down_gen, int f, vector<FrameMod>& frame_mod, i
 }
 
 static void
-apply_frame_mod (const vector<FrameMod>& frame_mod, const vector<complex<float>>& fft_out, vector<complex<float>>& fft_delta_spect)
+apply_frame_mod (const vector<FrameMod>& frame_mod, const vector<complex<float>>& fft_out, vector<complex<float>>& fft_delta_spect, float strength)
 {
   const float   min_mag = 1e-7;   // avoid computing pow (0.0, -water_delta) which would be inf
   for (size_t i = 0; i < frame_mod.size(); i++)
@@ -76,7 +76,7 @@ apply_frame_mod (const vector<FrameMod>& frame_mod, const vector<complex<float>>
       const float mag = abs (fft_out[i]);
       if (mag > min_mag)
         {
-          const float mag_factor = powf (mag, -Params::water_delta * data_bit_sign);
+          const float mag_factor = powf (mag, -strength * data_bit_sign);
 
           fft_delta_spect[i] = fft_out[i] * (mag_factor - 1);
         }
@@ -281,6 +281,30 @@ class WatermarkGen
   vector<int>               bitvec;
   vector<vector<FrameMod>>  frame_mod_vec_a;
   vector<vector<FrameMod>>  frame_mod_vec_b;
+  float
+  frame_strength (const vector<vector<complex<float>>>& fft_out) const
+  {
+    if (!Params::dynamic_strength)
+      return Params::water_delta;
+    double db_sum = 0;
+    int count = 0;
+    const double min_db = -120.0; // silence floor for dynamic masking
+    const double ref_db = -80.0;  // quiet program level -> minimum strength (tune if mix levels differ)
+    const double span_db = 60.0;  // spans roughly -80 dB to -20 dB for full range
+    for (const auto& channel_fft : fft_out)
+      {
+        for (int band = Params::profile_min_band; band <= Params::profile_max_band; band++)
+          {
+            db_sum += db_from_complex (channel_fft[band], min_db);
+            count++;
+          }
+      }
+    const double db_avg = count ? (db_sum / count) : min_db;
+    const double norm = (db_avg - ref_db) / span_db;
+    const double strength_factor = std::max (Params::dynamic_strength_min,
+                                             std::min (Params::dynamic_strength_max, norm));
+    return Params::water_delta * strength_factor;
+  }
 public:
   WatermarkGen (int n_channels, const vector<int>& bitvec) :
     n_channels (n_channels),
@@ -306,8 +330,9 @@ public:
       fft_delta_spect.push_back (vector<complex<float>> (fft_out.back().size()));
 
     const vector<FrameMod>& frame_mod = get_frame_mod (key);
+    const float strength = frame_strength (fft_out);
     for (int ch = 0; ch < n_channels; ch++)
-      apply_frame_mod (frame_mod, fft_out[ch], fft_delta_spect[ch]);
+      apply_frame_mod (frame_mod, fft_out[ch], fft_delta_spect[ch], strength);
 
     frame_number++;
     if (frame_number % frames_per_block == 0)
@@ -448,7 +473,11 @@ info_format (const string& label, const RawFormat& format)
 int
 add_stream_watermark (const Key& key, AudioInputStream *in_stream, AudioOutputStream *out_stream, const string& bits, size_t zero_frames)
 {
-  auto bitvec = parse_payload (bits);
+  string payload_bits = bits;
+  if (Params::dci_payload_enable)
+    payload_bits = build_dci_payload_hex (key);
+
+  auto bitvec = parse_payload (payload_bits);
   if (bitvec.empty())
     return 1;
 
@@ -466,6 +495,10 @@ add_stream_watermark (const Key& key, AudioInputStream *in_stream, AudioOutputSt
 
   /* write some informational messages */
   info ("Message:      %s\n", bit_vec_to_str (bitvec).c_str());
+  if (Params::dci_payload_enable)
+    info ("DCI Payload:  theater=%u time=%u reel=%u%s\n",
+          Params::dci_theater_id, Params::dci_time_id, Params::dci_reel_id,
+          Params::dci_payload_scramble ? " scrambled" : "");
   info ("Strength:     %.6g\n\n", Params::water_delta * 1000);
 
   if (in_stream->n_frames() == AudioInputStream::N_FRAMES_UNKNOWN)
@@ -655,5 +688,3 @@ add_watermark (const Key& key, const string& infile, const string& outfile, cons
 
   return add_stream_watermark (key, in_stream.get(), out_stream.get(), bits, 0);
 }
-
-
